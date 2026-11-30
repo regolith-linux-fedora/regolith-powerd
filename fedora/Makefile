@@ -9,7 +9,7 @@ LIBDIR ?= $(PREFIX)/lib64
 SYSCONFDIR ?= /etc
 BUILDDIR ?= _fedora_build
 INSTALL ?= install
-CP ?= cp -a --no-preserve=ownership
+CP ?= cp -a --no-preserve=ownership,context,xattr
 PYTHON ?= python3
 MESON_FLAGS ?= --buildtype=release
 
