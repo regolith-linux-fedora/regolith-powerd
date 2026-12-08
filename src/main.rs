@@ -334,16 +334,7 @@ impl Manager {
         let usual_idle = [SESSION_IN_FOREGROUND, IDLE_NOT_INHIBITED];
 
         if let Some(dim_timeout_sec) = times.dim {
-            let idle_brightness = self.power_settings.idle_brightness();
-            let action = format!(
-                r#"
-                {BACKLIGHT_FN}
-                export curr_brightness=$(backlight)
-                echo $curr_brightness | tee {DIM_SAVED_BRIGHTNESS}
-                if [ 1 -eq "$(echo "${{curr_brightness}} > {idle_brightness}" | bc)" ]; then
-                    backlight -S {idle_brightness}
-                fi"#,
-            );
+            let action = dim_cmd(self.power_settings.idle_brightness());
 
             // Dim screen to $idle_brightness when idle dim timeout hit, and
             // restore the brightness saved then (once: a dim left out above
@@ -648,6 +639,27 @@ const DISPLAY_ON: &str = "swaymsg output '*' dpms on";
 /// Where the idle dim keeps the brightness to restore, until it is restored.
 const DIM_SAVED_BRIGHTNESS: &str = "$XDG_RUNTIME_DIR/screen_brightness_old.var";
 
+/// Shell command that dims the screen to `idle_brightness` percent when it is
+/// brighter, saving the brightness for [`restore_dim_cmd`]. Without a
+/// backlight (a desktop with an external monitor, a VM) there is no
+/// brightness to read: then nothing is saved or set, rather than an empty
+/// value reaching bc and the `[` test, and the restore later running
+/// `backlight -S` with no value.
+fn dim_cmd(idle_brightness: impl std::fmt::Display) -> String {
+    format!(
+        r#"
+                {BACKLIGHT_FN}
+                export curr_brightness=$(backlight)
+                case "$curr_brightness" in ''|*[!0-9.]*) exit 0 ;; esac
+                echo $curr_brightness | tee {DIM_SAVED_BRIGHTNESS}
+                if [ 1 -eq "$(echo "${{curr_brightness}} > {idle_brightness}" | bc)" ]; then
+                    backlight -S {idle_brightness}
+                fi"#,
+    )
+    .trim()
+    .to_string()
+}
+
 /// Shell command that restores the brightness saved by the idle dim, once:
 /// with no dim since the last restore (or a dim left out), there is none.
 fn restore_dim_cmd() -> String {
@@ -667,7 +679,7 @@ fn restore_dim_cmd() -> String {
 /// take, so they are cut off.
 const BACKLIGHT_FN: &str = "backlight() { \
      if command -v brightnessctl >/dev/null 2>&1; then \
-     if [ $# -eq 0 ]; then brightnessctl -c backlight -m info | cut -d, -f4 | tr -d %; return; fi; \
+     if [ $# -eq 0 ]; then brightnessctl -c backlight -m info 2>/dev/null | cut -d, -f4 | tr -d %; return; fi; \
      brightnessctl -q -c backlight set \"${2%.*}%\" && return; \
      fi; light \"$@\"; }";
 
@@ -1043,6 +1055,48 @@ mod session_guard_tests {
         );
         // Without brightnessctl, light does both, as before.
         assert_eq!(run(&["light"]), ("".into(), "light \nlight -S 30\n".into()));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_dim_leaves_a_machine_without_backlight_alone() {
+        use super::{dim_cmd, restore_dim_cmd};
+        let dir = std::env::temp_dir()
+            .join(format!("regolith-powerd-test-{}-nobacklight", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        fake_tools(&bin, &["light", "brightnessctl"]);
+        let sh = |cmd: &str, fail: &str| {
+            let out = Command::new("/bin/sh")
+                .arg("-c")
+                .arg(cmd)
+                .env("PATH", &bin)
+                .env("XDG_RUNTIME_DIR", &dir)
+                .env("FAIL", fail)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stderr).unwrap()
+        };
+        // With a backlight at 60 %: saved and dimmed to 30 %.
+        let _ = fs::remove_file(dir.join("calls"));
+        assert_eq!(sh(&dim_cmd(30), ""), "");
+        assert_eq!(fs::read_to_string(dir.join("screen_brightness_old.var")).unwrap(), "60\n");
+        assert!(fs::read_to_string(dir.join("calls")).unwrap().ends_with("set 30%\n"));
+        let _ = fs::remove_file(dir.join("screen_brightness_old.var"));
+        // No backlight: brightnessctl finds none and light reports nothing
+        // usable. Nothing is saved, set or complained about, and the restore
+        // has nothing to do.
+        let _ = fs::remove_file(dir.join("calls"));
+        let fake_light = bin.join("light");
+        fs::write(&fake_light, "#!/bin/sh\necho light \"$*\" >> \"$XDG_RUNTIME_DIR/calls\"\nexit 1\n").unwrap();
+        assert_eq!(sh(&dim_cmd(30), "brightnessctl"), "");
+        assert!(!dir.join("screen_brightness_old.var").exists());
+        let calls = fs::read_to_string(dir.join("calls")).unwrap();
+        assert!(!calls.contains("set") && !calls.contains("-S"), "{calls}");
+        let _ = fs::remove_file(dir.join("calls"));
+        assert_eq!(sh(&restore_dim_cmd(), "brightnessctl"), "");
+        assert!(!dir.join("calls").exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 
